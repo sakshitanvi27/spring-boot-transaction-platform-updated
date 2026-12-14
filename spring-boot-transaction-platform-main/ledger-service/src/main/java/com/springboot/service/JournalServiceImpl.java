@@ -1,0 +1,349 @@
+package com.springboot.service;
+
+import com.springboot.dto.enums.JournalLineEntryType;
+import com.springboot.dto.enums.JournalStatus;
+import com.springboot.dto.events.AccountCreatedEvent;
+import com.springboot.dto.events.JournalEvent;
+import com.springboot.dto.events.JournalEventLine;
+import com.springboot.dto.events.TransactionEvent;
+import com.springboot.dto.exceptions.BusinessException;
+import com.springboot.dto.exceptions.ConflictException;
+import com.springboot.dto.exceptions.ResourceNotFoundException;
+import com.springboot.dto.exceptions.ValidationException;
+import com.springboot.dto.requests.JournalLineRequest;
+import com.springboot.dto.requests.JournalRequest;
+import com.springboot.dto.requests.ReversalRequest;
+import com.springboot.dto.requests.TransactionRequest;
+import com.springboot.dto.requests.TransferRequest;
+import com.springboot.dto.response.AccountBalances;
+import com.springboot.dto.response.AccountStatement;
+import com.springboot.dto.response.StatementEntry;
+import com.springboot.dto.response.JournalLineResponse;
+import com.springboot.dto.response.JournalResponse;
+import com.springboot.entity.Journal;
+import com.springboot.entity.JournalLines;
+import com.springboot.repository.JournalLineRepository;
+import com.springboot.outbox.OutboxService;
+import com.springboot.repository.JournalRepository;
+import com.springboot.repository.StatementRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.*;
+
+@RequiredArgsConstructor
+@Service
+public class JournalServiceImpl implements JournalService {
+    static final String EVENT_JOURNAL_POSTED = "JOURNAL_POSTED";
+    static final String EVENT_JOURNAL_REVERSED = "JOURNAL_REVERSED";
+    static final int MAX_STATEMENT_PAGE_SIZE = 200;
+    private static final int MAX_REFERENCE_LENGTH = 100;
+
+    private final JournalRepository journalRepository;
+    private final JournalLineRepository journalLineRepository;
+    private final StatementRepository statementRepository;
+    private final OutboxService outboxService;
+
+    @Transactional
+    @KafkaListener(topics = "transactions.created", groupId = "ledger-service-transaction")
+    public void processTransaction(TransactionEvent transactionEvent) {
+        TransactionRequest transactionRequest = transactionEvent.getTransactionRequest();
+        JournalRequest journalRequest = new JournalRequest("transfer", JournalStatus.POSTED, List.of(
+                new JournalLineRequest(transactionRequest.getFromAccountID(), transactionRequest.getAmount(), JournalLineEntryType.DEBIT),
+                new JournalLineRequest(transactionRequest.getToAccountId(), transactionRequest.getAmount(), JournalLineEntryType.CREDIT)
+        ));
+        createJournal(journalRequest, transactionEvent.getIdempotencyKey());
+    }
+
+    //TODO: resolve later @Transactional removing this as bitnami/kafka:3.7.0 does not support if
+    @Transactional
+    @KafkaListener(topics = "accounts.created", groupId = "ledger-service")
+    public void processAccountCreated(AccountCreatedEvent accountCreatedEvent) {
+        System.out.println("Received event in Ledger: " + accountCreatedEvent);
+        JournalRequest journalRequest = new JournalRequest();
+        journalRequest.setReference("Account Creation");
+        journalRequest.setJournalStatus(JournalStatus.POSTED);
+        List<JournalLineRequest> journalLineRequests = getJournalLineRequests(accountCreatedEvent);
+        journalRequest.setJournalLineRequests(journalLineRequests);
+        createJournal(journalRequest, accountCreatedEvent.getIdempotencyKey());
+    }
+
+    private List<JournalLineRequest> getJournalLineRequests(AccountCreatedEvent accountCreatedEvent) {
+        List<JournalLineRequest> journalLineRequests = new ArrayList<>();
+        JournalLineRequest journalLineRequest = new JournalLineRequest(
+                accountCreatedEvent.getAccountId(),
+                accountCreatedEvent.getInitialBalance(), JournalLineEntryType.CREDIT);
+        JournalLineRequest journalLineRequest1 = new JournalLineRequest(
+                accountCreatedEvent.getAccountId(),
+                accountCreatedEvent.getInitialBalance(), JournalLineEntryType.DEBIT);
+        journalLineRequests.add(journalLineRequest);
+        journalLineRequests.add(journalLineRequest1);
+        return journalLineRequests;
+    }
+
+    public void checkBalanceOfJournalLine(JournalRequest journalRequest) {
+        BigDecimal debitValue = journalRequest.getJournalLineRequests().stream()
+                .filter(i -> i.getEntryType().toString().equals("DEBIT"))
+                .map(JournalLineRequest::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        BigDecimal creditValue = journalRequest.getJournalLineRequests().stream()
+                .filter(i -> i.getEntryType().toString().equals("CREDIT"))
+                .map(JournalLineRequest::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        if (!debitValue.equals(creditValue)) {
+            throw new IllegalArgumentException("Journal is unbalanced");
+        }
+    }
+
+    @Transactional
+    public JournalResponse createJournal(JournalRequest journalRequest, String idempotencyKey) {
+        Optional<Journal> journal = journalRepository.findByIdempotencyKey(idempotencyKey);
+        if (journal.isPresent()) {
+            Journal journal1 = journal.get();
+            return new JournalResponse(journal1.getId(),
+                    journal1.getReference(),
+                    JournalStatus.valueOf(journal1.getStatus()),
+                    new ArrayList<>());
+        }
+
+        checkBalanceOfJournalLine(journalRequest);
+
+        Journal savedJournal = journalRepository.save(new Journal(idempotencyKey,
+                journalRequest.getReference(),
+                journalRequest.getJournalStatus().toString()));
+
+        List<JournalLineResponse> journalLineResponses = new ArrayList<>();
+        List<JournalLines> savedLines = new ArrayList<>();
+
+        for (int i = 0; i < journalRequest.getJournalLineRequests().size(); i++) {
+            JournalLineRequest journalLineRequest = journalRequest.getJournalLineRequests().get(i);
+            JournalLines journalLines = new JournalLines(savedJournal.getId(),
+                    journalLineRequest.getAccountId(),
+                    journalLineRequest.getAmount(), journalLineRequest.getEntryType().toString());
+            JournalLines savedLine = journalLineRepository.save(journalLines);
+            savedLines.add(savedLine);
+            journalLineResponses.add(convertJournalLine(savedLine));
+        }
+        recordJournalEvent(EVENT_JOURNAL_POSTED, savedJournal, savedLines, null);
+        return new JournalResponse(savedJournal.getId(),
+                savedJournal.getReference(),
+                JournalStatus.valueOf(savedJournal.getStatus()),
+                journalLineResponses);
+    }
+
+    private JournalLineResponse convertJournalLine(JournalLines journalLines) {
+        return new JournalLineResponse(journalLines.getId(),
+                journalLines.getAccountId(),
+                journalLines.getAmount(),
+                journalLines.getEntryType()
+        );
+    }
+
+    @Override
+    public AccountBalances getAccountBalance(UUID accountID) {
+        BigDecimal accountBalance = journalRepository.getAccountBalance(accountID);
+        return new AccountBalances(accountID, accountBalance);
+    }
+
+    @Transactional
+    @Override
+    public JournalResponse createJournalTransfer(TransferRequest transferRequest, String idempotencyKey) {
+        Optional<Journal> journal = journalRepository.findByIdempotencyKey(idempotencyKey);
+        if (journal.isPresent()) {
+            Journal journal1 = journal.get();
+            return new JournalResponse(journal1.getId(),
+                    journal1.getReference(),
+                    JournalStatus.valueOf(journal1.getStatus()),
+                    new ArrayList<>());
+        }
+
+        if (getAccountBalance(transferRequest.getDebitAccountId()).getBalance().compareTo(BigDecimal.ZERO) < 0) {
+            throw new BusinessException("Insufficient funds in account " + transferRequest.getDebitAccountId());
+        }
+
+
+        Journal posted = journalRepository.save(new Journal(idempotencyKey,
+                "Transfer from " + transferRequest.getDebitAccountId() + " to " + transferRequest.getCreditAccountId(),
+                "POSTED"));
+        JournalLines journalLines = new JournalLines();
+        journalLines.setJournalId(posted.getId());
+        journalLines.setAmount(transferRequest.getAmount());
+        journalLines.setAccountId(transferRequest.getDebitAccountId());
+        journalLines.setEntryType(JournalLineEntryType.DEBIT.toString());
+
+        JournalLines journalLinesCredit = new JournalLines();
+        journalLinesCredit.setJournalId(posted.getId());
+        journalLinesCredit.setAmount(transferRequest.getAmount());
+        journalLinesCredit.setAccountId(transferRequest.getCreditAccountId());
+        journalLinesCredit.setEntryType(JournalLineEntryType.CREDIT.toString());
+
+        journalLineRepository.saveAll(List.of(journalLines, journalLinesCredit));
+        recordJournalEvent(EVENT_JOURNAL_POSTED, posted, List.of(journalLines, journalLinesCredit), null);
+        return new JournalResponse(posted.getId(),
+                posted.getReference(),
+                JournalStatus.valueOf(posted.getStatus()),
+                List.of(convertJournalLine(journalLines),
+                        convertJournalLine(journalLinesCredit))
+        );
+    }
+
+    @Override
+    public JournalResponse getByJournalId(UUID journalId) {
+        return mapJournalResponseFromRaw(journalRepository.getByJournalId(journalId));
+    }
+
+    @Override
+    public JournalResponse getByAccountId(UUID accountId) {
+        return mapJournalResponseFromRaw(journalRepository.getByAccountId(accountId));
+    }
+
+    @Override
+    public List<AccountBalances> getAllAccountBalance() {
+        return mapAccountBalanceFromRaw(journalLineRepository.getAllAccountResponse());
+    }
+
+    @Override
+    public List<UUID> getReconciliation() {
+        return mapReconciliation(journalLineRepository.getReconciliation());
+    }
+
+    @Override
+    public AccountStatement getStatement(UUID accountId, Instant from, Instant to, JournalLineEntryType type,
+                                         int page, int size) {
+        if (page < 0) {
+            throw new ValidationException("page must be zero or greater");
+        }
+        if (size < 1 || size > MAX_STATEMENT_PAGE_SIZE) {
+            throw new ValidationException("size must be between 1 and " + MAX_STATEMENT_PAGE_SIZE);
+        }
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new ValidationException("from must not be after to");
+        }
+        String entryType = type == null ? null : type.name();
+        long total = statementRepository.countEntries(accountId, from, to, entryType);
+        List<StatementEntry> entries = total == 0
+                ? List.of()
+                : statementRepository.findEntries(accountId, from, to, entryType, size, (long) page * size);
+        int totalPages = (int) ((total + size - 1) / size);
+        return new AccountStatement(accountId, from, to, entryType, page, size, total, totalPages, entries);
+    }
+
+    @Transactional
+    @Override
+    public JournalResponse reverseJournal(UUID journalId, ReversalRequest reversalRequest, String idempotencyKey) {
+        Optional<Journal> replay = journalRepository.findByIdempotencyKey(idempotencyKey);
+        if (replay.isPresent()) {
+            Journal existing = replay.get();
+            if (!journalId.equals(existing.getReversesJournalId())) {
+                throw new ConflictException("Idempotency-Key was already used for a different request");
+            }
+            return mapJournalResponseFromRaw(journalRepository.getByJournalId(existing.getId()));
+        }
+
+        Journal original = journalRepository.findById(journalId)
+                .orElseThrow(() -> new ResourceNotFoundException("Journal not found: " + journalId));
+        if (original.getReversesJournalId() != null) {
+            throw new ConflictException("A reversal journal cannot be reversed");
+        }
+        if (!JournalStatus.POSTED.name().equals(original.getStatus())) {
+            throw new ConflictException("Only POSTED journals can be reversed");
+        }
+        if (journalRepository.existsByReversesJournalId(journalId)) {
+            throw new ConflictException("Journal " + journalId + " has already been reversed");
+        }
+        List<JournalLines> originalLines = journalLineRepository.findByJournalId(journalId);
+        if (originalLines.isEmpty()) {
+            throw new ConflictException("Journal " + journalId + " has no lines to reverse");
+        }
+
+        String reason = reversalRequest == null ? null : reversalRequest.getReason();
+        Journal reversal = new Journal(idempotencyKey, buildReversalReference(journalId, reason),
+                JournalStatus.POSTED.name());
+        reversal.setReversesJournalId(journalId);
+        Journal savedReversal;
+        try {
+            savedReversal = journalRepository.saveAndFlush(reversal);
+        } catch (DataIntegrityViolationException ex) {
+            throw new ConflictException("Journal " + journalId + " has already been reversed");
+        }
+
+        List<JournalLines> reversalLines = originalLines.stream()
+                .map(line -> new JournalLines(savedReversal.getId(), line.getAccountId(), line.getAmount(),
+                        oppositeEntryType(line.getEntryType())))
+                .toList();
+        List<JournalLines> savedLines = journalLineRepository.saveAll(reversalLines);
+
+        recordJournalEvent(EVENT_JOURNAL_REVERSED, savedReversal, savedLines, reason);
+        return new JournalResponse(savedReversal.getId(),
+                savedReversal.getReference(),
+                JournalStatus.valueOf(savedReversal.getStatus()),
+                savedLines.stream().map(this::convertJournalLine).toList());
+    }
+
+    private String buildReversalReference(UUID journalId, String reason) {
+        String reference = "Reversal of " + journalId;
+        if (reason != null && !reason.isBlank()) {
+            reference = reference + ": " + reason.trim();
+        }
+        return reference.length() > MAX_REFERENCE_LENGTH ? reference.substring(0, MAX_REFERENCE_LENGTH) : reference;
+    }
+
+    private String oppositeEntryType(String entryType) {
+        return JournalLineEntryType.DEBIT.name().equals(entryType)
+                ? JournalLineEntryType.CREDIT.name()
+                : JournalLineEntryType.DEBIT.name();
+    }
+
+    private void recordJournalEvent(String eventType, Journal journal, List<JournalLines> lines, String reason) {
+        List<JournalEventLine> eventLines = lines.stream()
+                .map(line -> new JournalEventLine(line.getAccountId(), line.getAmount(), line.getEntryType()))
+                .toList();
+        JournalEvent event = new JournalEvent(eventType, journal.getId(), journal.getReference(),
+                journal.getReversesJournalId(), reason, Instant.now(), eventLines);
+        outboxService.record(journal.getId().toString(), eventType, event);
+    }
+
+    private List<UUID> mapReconciliation(List<Map<String, Object>> data) {
+        List<UUID> res = new ArrayList<>();
+        for (Map<String, Object> map : data) {
+            res.add((UUID) map.get("journal_id"));
+        }
+        return res;
+    }
+
+    private List<AccountBalances> mapAccountBalanceFromRaw(List<Map<String, Object>> data) {
+        List<AccountBalances> accountBalances = new ArrayList<>();
+        for (Map<String, Object> map : data) {
+            accountBalances.add(new AccountBalances(
+                    (UUID) map.get("accountId"),
+                    (BigDecimal) map.get("balance")
+            ));
+        }
+        return accountBalances;
+    }
+
+    private JournalResponse mapJournalResponseFromRaw(List<Map<String, Object>> byJournalId) {
+        if (byJournalId.isEmpty()) {
+            throw new RuntimeException("Journal not found");
+        }
+        Map<String, Object> firstRow = byJournalId.get(0);
+        List<JournalLineResponse> journalLineResponses = new ArrayList<>();
+        for (Map<String, Object> item : byJournalId) {
+            journalLineResponses.add(
+                    new JournalLineResponse((UUID) item.get("journal_line_id"),
+                            (UUID) item.get("account_id"),
+                            (BigDecimal) item.get("amount"),
+                            (String) item.get("entry_type")));
+        }
+        return new JournalResponse((UUID) firstRow.get("journal_id"), (String) firstRow.get("reference"),
+                JournalStatus.valueOf((String) firstRow.get("status")),
+                journalLineResponses);
+    }
+}
